@@ -1,0 +1,379 @@
+#include <SPI.h>
+#include <SD.h>
+#include <mcp_can.h>
+
+// =====================================================================
+//  WIRING NOTES
+//  ESP-01 is on the HARDWARE serial port (Uno pins 0 = RX, 1 = TX):
+//    Uno pin 1 (TX) --[2k]--+--[1k]-- GND      (junction -> ESP-01 RX)
+//    Uno pin 0 (RX) <-------------------------- ESP-01 TX  (direct)
+//    ESP-01 VCC + CH_PD(EN) -> 3.3V (CH_PD via 10k as in your photo)
+//    ESP-01 GND -> GND
+//  !! Pins 0/1 are shared with USB. Unplug the ESP-01 TX/RX wires
+//     while uploading, and DO NOT use Serial Monitor (Serial = ESP-01).
+//  The ESP-01 needs AT firmware (not NodeMCU/Arduino-core firmware).
+// =====================================================================
+
+// ---------------- WiFi settings ----------------
+const char WIFI_SSID[] = "Yugant's F17";
+const char WIFI_PASS[] = "None";
+const long ESP_BAUD    = 9600;   // ESP-01 AT default is usually 115200 (older: 9600)
+
+// ---------------- Pins ----------------
+const int CAN_CS_PIN = 10;   // MCP2515 CS
+const int SD_CS_PIN  = 8;    // HW-125 SD module CS
+
+// ---------------- CAN ----------------
+MCP_CAN CAN(CAN_CS_PIN);
+unsigned long rxId = 0;
+unsigned char len = 0;
+unsigned char buf[8] = {0};
+
+// ---------------- SD / CSV ----------------
+const char LOG_NAME[] = "CANLOG.CSV";   // SD library needs 8.3 file names
+File logFile;
+bool sdOK = false;
+unsigned long rowCount = 0;
+
+// ---------------- WiFi state ----------------
+bool wifiOK = false;
+char ipStr[16] = "";
+char rxLine[40];
+uint8_t rxLineLen = 0;
+
+// ---------------- Latest known values ----------------
+float currentA = 0, voltageV = 0, soc = 0;
+int tempHigh = 0, tempLow = 0;
+uint8_t dtc1 = 0, dtc2 = 0, dtc3 = 0;
+
+// Prints active fault codes to any Print target (file).
+#define FLAG(val, bit, code, text)                          \
+  if ((val) & (1 << (bit))) {                               \
+    if (n++) out.print(sep);                                \
+    out.print(F(code));                                     \
+    if (verbose) {                                          \
+      out.print(F(" ("));                                   \
+      out.print(F(text));                                   \
+      out.print(')');                                       \
+    }                                                       \
+  }
+
+uint8_t printDTCs(Print &out, uint8_t f1, uint8_t f2, uint8_t f3, char sep, bool verbose) {
+  uint8_t n = 0;
+
+  // DTC flags #1
+  FLAG(f1, 0, "P0A07", "Discharge Limit Enforcement Fault");
+  FLAG(f1, 1, "P0A08", "Charger Safety Relay Fault");
+  FLAG(f1, 2, "P0A09", "Internal Hardware Fault");
+  FLAG(f1, 3, "P0A0A", "Internal Heatsink Thermistor Fault");
+  FLAG(f1, 4, "P0A0B", "Internal Software Fault");
+  FLAG(f1, 5, "P0A0C", "Highest Cell Voltage Too High Fault");
+  FLAG(f1, 6, "P0A0E", "Lowest Cell Voltage Too Low Fault");
+  FLAG(f1, 7, "P0A10", "Pack Too Hot Fault");
+
+  // DTC flags #2
+  FLAG(f2, 0, "P0A1F", "Internal Communication Fault");
+  FLAG(f2, 1, "P0A12", "Cell Balancing Stuck Off Fault");
+  FLAG(f2, 2, "P0A80", "Weak Cell Fault");
+  FLAG(f2, 3, "P0AFA", "Low Cell Voltage Fault");
+  FLAG(f2, 4, "P0A04", "Open Wiring Fault");
+  FLAG(f2, 5, "P0AC0", "Current Sensor Fault");
+  FLAG(f2, 6, "P0A0D", "Highest Cell Voltage Over 5V Fault");
+  FLAG(f2, 7, "P0A0F", "Cell ASIC Fault");
+
+  // DTC flags #3
+  FLAG(f3, 0, "P0A02", "Weak Pack Fault");
+  FLAG(f3, 1, "P0A81", "Fan Monitor Fault");
+  FLAG(f3, 2, "P0A9C", "Thermistor Fault");
+  FLAG(f3, 3, "U0100", "External Communication Fault");
+  FLAG(f3, 4, "P0560", "Redundant Power Supply Fault");
+  FLAG(f3, 5, "P0AA6", "High Voltage Isolation Fault");
+  FLAG(f3, 6, "P0A05", "Input Power Supply Fault");
+  FLAG(f3, 7, "P0A06", "Charge Limit Enforcement Fault");
+
+  return n;
+}
+
+// =====================================================================
+//  ESP-01 (AT firmware) helpers - all on hardware Serial
+// =====================================================================
+
+// Waits until the text 't' appears on Serial, or times out.
+bool waitFor(const char *t, unsigned int ms) {
+  uint8_t m = 0, L = strlen(t);
+  unsigned long st = millis();
+  while (millis() - st < ms) {
+    while (Serial.available()) {
+      char c = Serial.read();
+      if (c == t[m]) { if (++m == L) return true; }
+      else m = (c == t[0]) ? 1 : 0;
+    }
+  }
+  return false;
+}
+
+// Reads whatever arrives for 'ms' milliseconds into out[].
+void readInto(char *out, uint8_t size, unsigned int ms) {
+  uint8_t i = 0;
+  unsigned long st = millis();
+  while (millis() - st < ms) {
+    while (Serial.available()) {
+      char c = Serial.read();
+      if (i < size - 1) out[i++] = c;
+    }
+  }
+  out[i] = 0;
+}
+
+void flushRx() { while (Serial.available()) Serial.read(); }
+
+// Sends 'data' (from flash or RAM) to client 'id' using AT+CIPSEND.
+bool espSend(uint8_t id, const char *data, uint16_t n) {
+  flushRx();
+  Serial.print(F("AT+CIPSEND="));
+  Serial.print(id);
+  Serial.print(',');
+  Serial.println(n);
+  if (!waitFor(">", 1000)) return false;
+  Serial.write((const uint8_t *)data, n);
+  return waitFor("SEND OK", 1500);
+}
+
+bool espSendP(uint8_t id, const __FlashStringHelper *f) {
+  flushRx();
+  uint16_t n = strlen_P((PGM_P)f);
+  Serial.print(F("AT+CIPSEND="));
+  Serial.print(id);
+  Serial.print(',');
+  Serial.println(n);
+  if (!waitFor(">", 1000)) return false;
+  Serial.print(f);
+  return waitFor("SEND OK", 1500);
+}
+
+// Builds and sends the status page to one browser connection.
+void serveClient(uint8_t id) {
+  char sI[10], sV[10], sS[8], sP[12];
+  dtostrf(currentA, 1, 1, sI);
+  dtostrf(voltageV, 1, 1, sV);
+  dtostrf(soc, 1, 1, sS);
+  dtostrf(currentA * voltageV, 1, 1, sP);
+  uint8_t faults = __builtin_popcount(dtc1) + __builtin_popcount(dtc2) + __builtin_popcount(dtc3);
+
+  char body[170];
+  int n = snprintf(body, sizeof(body),
+      "<meta http-equiv=refresh content=2><pre>"
+      "Current: %s A\nVoltage: %s V\nSOC: %s %%\nPower: %s W\n"
+      "Temp High/Low: %d / %d C\nFaults: %u\nRows logged: %lu</pre>",
+      sI, sV, sS, sP, tempHigh, tempLow, faults, rowCount);
+  if (n < 0) n = 0;
+  if (n > (int)sizeof(body) - 1) n = sizeof(body) - 1;
+
+  if (espSendP(id, F("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n"))) {
+    espSend(id, body, n);
+  }
+
+  flushRx();
+  Serial.print(F("AT+CIPCLOSE="));
+  Serial.println(id);
+  waitFor("OK", 500);
+}
+
+// Call every loop: looks for "+IPD,<id>,<len>:GET ..." from the ESP-01
+void handleESP() {
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c == '\n') {
+      if (rxLineLen > 6 && memcmp(rxLine, "+IPD,", 5) == 0 && strstr(rxLine, "GET")) {
+        serveClient(rxLine[5] - '0');
+      }
+      rxLineLen = 0;
+      rxLine[0] = 0;
+    } else if (c != '\r' && rxLineLen < sizeof(rxLine) - 1) {
+      rxLine[rxLineLen++] = c;
+      rxLine[rxLineLen] = 0;
+    }
+  }
+}
+
+// Connects to WiFi and starts a web server on port 80.
+bool espInit() {
+  // Find the baud rate the ESP-01 answers at (tries ESP_BAUD first, then others)
+  const long bauds[] = {ESP_BAUD, 115200, 9600, 57600};
+  bool found = false;
+  for (uint8_t b = 0; b < 4 && !found; b++) {
+    Serial.begin(bauds[b]);
+    delay(300);
+    for (uint8_t t = 0; t < 4; t++) {
+      flushRx();
+      Serial.println(F("AT"));
+      if (waitFor("OK", 1000)) { found = true; break; }
+    }
+    if (!found) Serial.end();
+  }
+  if (!found) return false;                    // ESP-01 never answered: wiring / power / CH_PD
+
+  Serial.println(F("ATE0"));                   // turn command echo off
+  waitFor("OK", 1000);
+  flushRx();
+
+  Serial.println(F("AT+CWMODE=1"));
+  if (!waitFor("OK", 2000)) return false;
+
+  Serial.print(F("AT+CWJAP=\""));
+  Serial.print(WIFI_SSID);
+  Serial.print(F("\",\""));
+  Serial.print(WIFI_PASS);
+  Serial.println('"');
+  if (!waitFor("OK", 20000)) return false;     // wrong SSID/password or weak signal
+
+  Serial.println(F("AT+CIPMUX=1"));
+  waitFor("OK", 1500);
+  Serial.println(F("AT+CIPSERVER=1,80"));
+  if (!waitFor("OK", 1500)) return false;
+
+  // Read our IP address
+  flushRx();
+  Serial.println(F("AT+CIFSR"));
+  char tmp[90];
+  readInto(tmp, sizeof(tmp), 1200);
+  char *p = strstr(tmp, "STAIP,\"");
+  if (p) {
+    p += 7;
+    uint8_t i = 0;
+    while (*p && *p != '"' && i < sizeof(ipStr) - 1) ipStr[i++] = *p++;
+    ipStr[i] = 0;
+  }
+  return true;
+}
+
+// =====================================================================
+//  SD logging
+// =====================================================================
+
+// Writes one CSV row using the latest known values
+void logRow(unsigned long id) {
+  if (!sdOK) return;
+
+  float powerW = currentA * voltageV;   // + = discharging, - = charging
+
+  logFile.print(++rowCount);            logFile.print(',');
+  logFile.print(millis());              logFile.print(',');
+  logFile.print(F("0x"));
+  logFile.print(id, HEX);               logFile.print(',');
+  logFile.print(currentA, 1);           logFile.print(',');
+  logFile.print(voltageV, 1);           logFile.print(',');
+  logFile.print(soc, 1);                logFile.print(',');
+  logFile.print(tempHigh);              logFile.print(',');
+  logFile.print(tempLow);               logFile.print(',');
+  logFile.print(powerW, 1);             logFile.print(',');
+
+  uint8_t faultCount = __builtin_popcount(dtc1) + __builtin_popcount(dtc2) + __builtin_popcount(dtc3);
+  logFile.print(faultCount);            logFile.print(',');
+
+  if (faultCount == 0) {
+    logFile.print(F("NO FAULT"));
+  } else {
+    printDTCs(logFile, dtc1, dtc2, dtc3, '|', true);
+  }
+  logFile.println();
+  logFile.flush();                      // data is safe even if power is cut
+}
+
+// Opens the log file for appending. Tries CANLOG.CSV first, then LOG01..LOG99.CSV
+bool openLogFile() {
+  char name[13];
+  strcpy(name, LOG_NAME);
+
+  for (uint8_t attempt = 0; attempt <= 99; attempt++) {
+    if (attempt > 0) snprintf(name, sizeof(name), "LOG%02u.CSV", attempt);
+
+    bool isNew = !SD.exists(name);
+    logFile = SD.open(name, FILE_WRITE);
+    if (!logFile) continue;
+
+    if (isNew) {
+      size_t written = logFile.println(F("Counter,Time_ms,CAN_ID,Current_A,Voltage_V,SOC_pct,TempHigh_C,TempLow_C,Power_W,Fault_Count,Fault_Details"));
+      logFile.flush();
+      if (written == 0) {
+        logFile.close();
+        return false;
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
+// Saves the ESP-01 IP address to IP.TXT so you can find the web page
+void saveIP() {
+  if (!sdOK || !wifiOK) return;
+  SD.remove("IP.TXT");
+  File f = SD.open("IP.TXT", FILE_WRITE);
+  if (f) {
+    f.println(ipStr);
+    f.close();
+  }
+}
+
+// =====================================================================
+//  setup / loop
+// =====================================================================
+void setup() {
+  // NOTE: Serial is used ONLY for the ESP-01 (pins 0/1). No debug prints.
+
+  // Keep both SPI devices deselected while initialising
+  pinMode(CAN_CS_PIN, OUTPUT); digitalWrite(CAN_CS_PIN, HIGH);
+  pinMode(SD_CS_PIN,  OUTPUT); digitalWrite(SD_CS_PIN,  HIGH);
+
+  // ---- CAN ----
+  if (CAN.begin(MCP_ANY, CAN_500KBPS, MCP_8MHZ) != CAN_OK) {
+    while (1) delay(100);               // CAN failed: check wiring / CS pin / crystal setting
+  }
+  CAN.setMode(MCP_NORMAL);
+
+  // ---- SD card ----
+  if (SD.begin(SD_CS_PIN)) {
+    sdOK = openLogFile();
+  }
+
+  // ---- WiFi (ESP-01) ----
+  wifiOK = espInit();
+  saveIP();                             // writes IP.TXT on the SD card
+}
+
+void loop() {
+  // Serve any web page request
+  if (wifiOK) handleESP();
+
+  // Only act when a new frame has actually arrived
+  if (CAN.checkReceive() != CAN_MSGAVAIL) return;
+
+  CAN.readMsgBuf(&rxId, &len, buf);
+
+  // The library sets bit 31 for extended frames and bit 30 for RTR; strip them
+  unsigned long id = rxId & 0x1FFFFFFFUL;
+
+  // ---- Pack status frame (0x6D0 = 1744) ----
+  if (id == 1744 && len >= 7) {
+    int16_t  rawCurrent = (int16_t)((buf[0] << 8) | buf[1]);    // signed, 0.1 A/bit
+    uint16_t rawVoltage = (uint16_t)((buf[2] << 8) | buf[3]);   // 0.1 V/bit
+
+    currentA = rawCurrent / 10.0;
+    voltageV = rawVoltage / 10.0;
+    soc      = buf[4] / 2.0;                                    // 0.5 %/bit
+    tempHigh = buf[5];
+    tempLow  = buf[6];
+
+    logRow(id);
+  }
+
+  // ---- DTC frames: 0x20, extended 0x1FA00700, 0x6D1 (1745) ----
+  else if ((id == 32 || id == 0x1FA00700UL || id == 1745) && len >= 4) {
+    dtc1 = buf[0];
+    dtc2 = buf[2];    // buf[1] is skipped, same as your original; verify with your BMS doc
+    dtc3 = buf[3];
+
+    logRow(id);
+  }
+}
