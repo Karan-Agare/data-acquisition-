@@ -15,9 +15,12 @@
 // =====================================================================
 
 // ---------------- WiFi settings ----------------
-const char WIFI_SSID[] = "Yugant's F17";
-const char WIFI_PASS[] = "None";
-const long ESP_BAUD    = 9600;   // ESP-01 AT default is usually 115200 (older: 9600)
+const char WIFI_SSID[] = "Ved";
+const char WIFI_PASS[] = "88888888";
+const long ESP_BAUD    = 115200;   // ESP-01 AT default is usually 115200 (older: 9600)
+
+// Teammates must enter this key in the dashboard. Change it, and keep it short (max ~12 chars).
+const char ACCESS_KEY[] = "sae2026";
 
 // ---------------- Pins ----------------
 const int CAN_CS_PIN = 10;   // MCP2515 CS
@@ -38,13 +41,14 @@ unsigned long rowCount = 0;
 // ---------------- WiFi state ----------------
 bool wifiOK = false;
 char ipStr[16] = "";
-char rxLine[40];
+char rxLine[56];
 uint8_t rxLineLen = 0;
 
 // ---------------- Latest known values ----------------
 float currentA = 0, voltageV = 0, soc = 0;
 int tempHigh = 0, tempLow = 0;
 uint8_t dtc1 = 0, dtc2 = 0, dtc3 = 0;
+unsigned long lastFrameMs = 0;           // when the last CAN frame arrived (0 = none yet)
 
 // Prints active fault codes to any Print target (file).
 #define FLAG(val, bit, code, text)                          \
@@ -151,32 +155,50 @@ bool espSendP(uint8_t id, const __FlashStringHelper *f) {
   return waitFor("SEND OK", 1500);
 }
 
-// Builds and sends the status page to one browser connection.
-void serveClient(uint8_t id) {
+// Sends header (from flash) + body (from RAM) as ONE reply, then closes the connection.
+void sendReply(uint8_t id, const __FlashStringHelper *hdr, const char *body, uint8_t n) {
+  flushRx();
+  Serial.print(F("AT+CIPSEND="));
+  Serial.print(id);
+  Serial.print(',');
+  Serial.println((int)(strlen_P((PGM_P)hdr) + n));
+  if (waitFor(">", 1000)) {
+    Serial.print(hdr);
+    if (n) Serial.write((const uint8_t *)body, n);
+    waitFor("SEND OK", 1500);
+  }
+  flushRx();
+  Serial.print(F("AT+CIPCLOSE="));
+  Serial.println(id);
+  waitFor("OK", 500);
+}
+
+// Replies with the latest values as a tiny JSON object (the dashboard does the rest)
+void serveData(uint8_t id) {
   char sI[10], sV[10], sS[8], sP[12];
   dtostrf(currentA, 1, 1, sI);
   dtostrf(voltageV, 1, 1, sV);
   dtostrf(soc, 1, 1, sS);
   dtostrf(currentA * voltageV, 1, 1, sP);
-  uint8_t faults = __builtin_popcount(dtc1) + __builtin_popcount(dtc2) + __builtin_popcount(dtc3);
+  unsigned long age = lastFrameMs ? (millis() - lastFrameMs) : 99999UL;
 
-  char body[170];
+  char body[128];
   int n = snprintf(body, sizeof(body),
-      "<meta http-equiv=refresh content=2><pre>"
-      "Current: %s A\nVoltage: %s V\nSOC: %s %%\nPower: %s W\n"
-      "Temp High/Low: %d / %d C\nFaults: %u\nRows logged: %lu</pre>",
-      sI, sV, sS, sP, tempHigh, tempLow, faults, rowCount);
+      "{\"i\":%s,\"v\":%s,\"s\":%s,\"p\":%s,\"th\":%d,\"tl\":%d,\"d\":[%u,%u,%u],\"r\":%lu,\"a\":%lu}",
+      sI, sV, sS, sP, tempHigh, tempLow, dtc1, dtc2, dtc3, rowCount, age);
   if (n < 0) n = 0;
   if (n > (int)sizeof(body) - 1) n = sizeof(body) - 1;
 
-  if (espSendP(id, F("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n"))) {
-    espSend(id, body, n);
-  }
+  sendReply(id, F("HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"), body, n);
+}
 
-  flushRx();
-  Serial.print(F("AT+CIPCLOSE="));
-  Serial.println(id);
-  waitFor("OK", 500);
+// True if the request line contains "/data?k=<ACCESS_KEY>" followed by a space or end
+bool keyOK(const char *line) {
+  const char *k = strstr(line, "/data?k=");
+  if (!k) return false;
+  k += 8;
+  uint8_t L = strlen(ACCESS_KEY);
+  return strncmp(k, ACCESS_KEY, L) == 0 && (k[L] == ' ' || k[L] == '&' || k[L] == 0);
 }
 
 // Call every loop: looks for "+IPD,<id>,<len>:GET ..." from the ESP-01
@@ -185,7 +207,9 @@ void handleESP() {
     char c = Serial.read();
     if (c == '\n') {
       if (rxLineLen > 6 && memcmp(rxLine, "+IPD,", 5) == 0 && strstr(rxLine, "GET")) {
-        serveClient(rxLine[5] - '0');
+        uint8_t id = rxLine[5] - '0';
+        if (keyOK(rxLine)) serveData(id);
+        else sendReply(id, F("HTTP/1.1 403 Forbidden\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"), "", 0);
       }
       rxLineLen = 0;
       rxLine[0] = 0;
@@ -365,15 +389,17 @@ void loop() {
     tempHigh = buf[5];
     tempLow  = buf[6];
 
+    lastFrameMs = millis();
     logRow(id);
   }
 
   // ---- DTC frames: 0x20, extended 0x1FA00700, 0x6D1 (1745) ----
   else if ((id == 32 || id == 0x1FA00700UL || id == 1745) && len >= 4) {
     dtc1 = buf[0];
-    dtc2 = buf[2];    // buf[1] is skipped, same as your original; verify with your BMS doc
-    dtc3 = buf[3];
+    dtc2 = buf[3];    // buf[1] is skipped, same as your original; verify with your BMS doc
+    dtc3 = buf[2];    // exchange it it if thermistor error is shown for the weak cell fault 
 
+    lastFrameMs = millis();
     logRow(id);
   }
 }
